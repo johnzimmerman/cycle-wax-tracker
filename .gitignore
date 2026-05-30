@@ -1,0 +1,8 @@
+functions/venv/
+functions/__pycache__/
+functions/.env
+functions/*.local
+scripts/__pycache__/
+**/*.pyc
+.DS_Store
+wax-chain-tracker-requirements-firebase.md
