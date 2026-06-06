@@ -1,6 +1,9 @@
 """
 Wax Chain Mileage Tracker — Firebase Cloud Functions
 """
+import hashlib
+import hmac
+import json
 import logging
 import secrets
 import smtplib
@@ -11,7 +14,7 @@ from typing import Optional
 
 import firebase_admin
 from firebase_admin import firestore
-from firebase_functions import scheduler_fn, https_fn
+from firebase_functions import firestore_fn, https_fn
 from firebase_functions.params import SecretParam, StringParam, IntParam
 from itsdangerous import URLSafeTimedSerializer, SignatureExpired, BadSignature
 import requests
@@ -25,6 +28,7 @@ logger = logging.getLogger(__name__)
 STRAVA_CLIENT_SECRET = SecretParam("STRAVA_CLIENT_SECRET")
 SMTP_PASSWORD = SecretParam("SMTP_PASSWORD")
 RESET_SECRET = SecretParam("RESET_SECRET")
+STRAVA_WEBHOOK_VERIFY_TOKEN = SecretParam("STRAVA_WEBHOOK_VERIFY_TOKEN")
 
 # ── Non-secret params (from .env / Firebase Functions environment) ───────────
 STRAVA_CLIENT_ID = StringParam("STRAVA_CLIENT_ID")
@@ -42,10 +46,12 @@ ESCALATION_STEP_MI = IntParam("ESCALATION_STEP_MI")
 # ── Constants ────────────────────────────────────────────────────────────────
 STRAVA_TOKEN_URL = "https://www.strava.com/oauth/token"
 STRAVA_ACTIVITIES_URL = "https://www.strava.com/api/v3/athlete/activities"
+STRAVA_ACTIVITY_URL = "https://www.strava.com/api/v3/activities/{}"
 METERS_PER_MILE = 1609.344
 STATE_COLLECTION = "state"
 STATE_DOC_ID = "singleton"
 RIDES_COLLECTION = "counted_rides"
+WEBHOOK_EVENTS_COLLECTION = "webhook_events"
 RESET_TOKEN_MAX_AGE = 60 * 24 * 3600  # 60 days in seconds
 
 
@@ -314,6 +320,71 @@ def _transact_check_and_update(
 
 
 @firestore.transactional
+def _transact_update_ride_distance(
+    transaction,
+    db: firestore.Client,
+    activity_id: str,
+    new_distance_mi: float,
+    warn_mi: int,
+    alert_mi: int,
+    escalation_step: int,
+) -> Optional[dict]:
+    """
+    Atomically adjust cumulative miles when a counted ride's distance changes.
+    Returns result dict or None if the ride is not in the current cycle.
+    """
+    state_ref = db.collection(STATE_COLLECTION).document(STATE_DOC_ID)
+    ride_ref = db.collection(RIDES_COLLECTION).document(activity_id)
+
+    state_snap = state_ref.get(transaction=transaction)
+    ride_snap = ride_ref.get(transaction=transaction)
+
+    if not ride_snap.exists:
+        return None
+
+    state = state_snap.to_dict() if state_snap.exists else {}
+    current_cycle_id = state.get("current_cycle_id", 1)
+    ride = ride_snap.to_dict()
+
+    if ride.get("cycle_id") != current_cycle_id:
+        # Distance correction on a prior-cycle ride doesn't affect the current total
+        return None
+
+    old_distance_mi = float(ride.get("distance_miles", 0.0))
+    delta = new_distance_mi - old_distance_mi
+    if abs(delta) < 0.001:
+        return None
+
+    cumulative_miles = float(state.get("cumulative_miles", 0.0))
+    notifications_sent = list(state.get("notifications_sent", []))
+    new_cumulative = cumulative_miles + delta
+
+    thresholds_to_notify = compute_thresholds_to_notify(
+        cumulative_miles, new_cumulative, notifications_sent,
+        warn_mi, alert_mi, escalation_step,
+    )
+
+    now_ts = datetime.now(timezone.utc)
+    transaction.update(ride_ref, {"distance_miles": new_distance_mi})
+    new_notifications_sent = notifications_sent + [t["key"] for t in thresholds_to_notify]
+    transaction.update(state_ref, {
+        "cumulative_miles": new_cumulative,
+        "last_check_at": now_ts,
+        "notifications_sent": new_notifications_sent,
+    })
+
+    return {
+        "rides_added": 0,
+        "miles_added": delta,
+        "prev_cumulative": cumulative_miles,
+        "new_cumulative": new_cumulative,
+        "thresholds_to_notify": thresholds_to_notify,
+        "athlete_id": str(state.get("athlete_id", "")),
+        "last_check_at_prev": state.get("last_check_at"),
+    }
+
+
+@firestore.transactional
 def _transact_reset(transaction, state_ref, token_nonce: str) -> tuple[str, int, float]:
     """Zero the mileage counter. Returns (status, new_cycle_id, prior_miles)."""
     state_snap = state_ref.get(transaction=transaction)
@@ -336,7 +407,7 @@ def _transact_reset(transaction, state_ref, token_nonce: str) -> tuple[str, int,
     return "reset", new_cycle_id, prior_miles
 
 
-# ── Core check logic (shared between Cloud Function and local scripts) ────────
+# ── Core logic (shared between Cloud Functions and local scripts) ─────────────
 
 def run_check(db: firestore.Client, config: dict) -> dict:
     """
@@ -383,52 +454,83 @@ def run_check(db: firestore.Client, config: dict) -> dict:
     return result
 
 
-# ── Cloud Functions ───────────────────────────────────────────────────────────
+def handle_activity_update(
+    db: firestore.Client,
+    activity_id: str,
+    access_token: str,
+    config: dict,
+) -> Optional[dict]:
+    """
+    Handle an update event for a previously-counted activity.
+    Fetches fresh distance from Strava and adjusts cumulative miles if it changed.
+    Returns result dict (with thresholds_to_notify) or None if no adjustment was needed.
+    """
+    resp = requests.get(
+        STRAVA_ACTIVITY_URL.format(activity_id),
+        headers={"Authorization": f"Bearer {access_token}"},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    activity = resp.json()
+    new_distance_mi = activity["distance"] / METERS_PER_MILE
 
-@scheduler_fn.on_schedule(
-    schedule="every day 03:00",
-    timezone="America/Chicago",
-    secrets=[STRAVA_CLIENT_SECRET, SMTP_PASSWORD, RESET_SECRET],
-)
-def check_mileage(event: scheduler_fn.ScheduledEvent) -> None:
-    db = _get_db()
-    config = {
+    warn_mi = int(config.get("warn_threshold_mi", 180))
+    alert_mi = int(config.get("alert_threshold_mi", 200))
+    escalation_step = int(config.get("escalation_step_mi", 25))
+
+    txn = db.transaction()
+    return _transact_update_ride_distance(
+        txn, db, activity_id, new_distance_mi, warn_mi, alert_mi, escalation_step
+    )
+
+
+def _load_function_config() -> dict:
+    """Build config dict from environment params (used inside Cloud Functions only)."""
+    return {
         "strava_client_id": STRAVA_CLIENT_ID.value,
         "strava_client_secret": STRAVA_CLIENT_SECRET.value,
         "strava_bike_gear_id": STRAVA_BIKE_GEAR_ID.value,
         "warn_threshold_mi": WARN_THRESHOLD_MI.value,
         "alert_threshold_mi": ALERT_THRESHOLD_MI.value,
         "escalation_step_mi": ESCALATION_STEP_MI.value,
+        "email_from": EMAIL_FROM.value,
+        "email_to": EMAIL_TO.value,
+        "smtp_host": SMTP_HOST.value,
+        "smtp_port": SMTP_PORT.value,
+        "smtp_user": SMTP_USER.value,
+        "smtp_password": SMTP_PASSWORD.value,
+        "reset_secret": RESET_SECRET.value,
+        "public_base_url": PUBLIC_BASE_URL.value,
     }
 
-    result = run_check(db, config)
 
+def _send_threshold_notifications(db: firestore.Client, result: dict, config: dict) -> None:
+    """Send email notifications for any crossed thresholds. No-op if none crossed."""
     if not result["thresholds_to_notify"]:
         return
 
-    # Re-read athlete_id from state (written by auth.py)
     state = db.collection(STATE_COLLECTION).document(STATE_DOC_ID).get().to_dict() or {}
     athlete_id = str(state.get("athlete_id", "unknown"))
 
-    reset_token = make_reset_token(RESET_SECRET.value, athlete_id)
-    reset_url = f"{PUBLIC_BASE_URL.value}/reset?token={reset_token}"
+    reset_token = make_reset_token(config["reset_secret"], athlete_id)
+    reset_url = f"{config['public_base_url']}/reset?token={reset_token}"
 
     subject, html_body = build_email_content(
         result["new_cumulative"],
         result["thresholds_to_notify"],
         reset_url,
-        int(WARN_THRESHOLD_MI.value),
-        int(ALERT_THRESHOLD_MI.value),
-        int(ESCALATION_STEP_MI.value),
+        int(config["warn_threshold_mi"]),
+        int(config["alert_threshold_mi"]),
+        int(config["escalation_step_mi"]),
     )
 
     msg_id = send_email(
-        smtp_host=SMTP_HOST.value,
-        smtp_port=int(SMTP_PORT.value),
-        smtp_user=SMTP_USER.value,
-        smtp_password=SMTP_PASSWORD.value,
-        from_addr=EMAIL_FROM.value,
-        to_addr=EMAIL_TO.value,
+        smtp_host=config["smtp_host"],
+        smtp_port=int(config["smtp_port"]),
+        smtp_user=config["smtp_user"],
+        smtp_password=config["smtp_password"],
+        from_addr=config["email_from"],
+        to_addr=config["email_to"],
         subject=subject,
         html_body=html_body,
     )
@@ -436,9 +538,130 @@ def check_mileage(event: scheduler_fn.ScheduledEvent) -> None:
     logger.info("Notification email sent", extra={
         "thresholds": [t["key"] for t in result["thresholds_to_notify"]],
         "cumulative": result["new_cumulative"],
-        "recipient": EMAIL_TO.value,
+        "recipient": config["email_to"],
         "message_id": msg_id,
     })
+
+
+# ── Cloud Functions ───────────────────────────────────────────────────────────
+
+@https_fn.on_request(
+    secrets=[STRAVA_CLIENT_SECRET, STRAVA_WEBHOOK_VERIFY_TOKEN]
+)
+def strava_webhook(req: https_fn.Request) -> https_fn.Response:
+    """
+    Strava webhook endpoint. GET handles the subscription challenge; POST verifies
+    the event and enqueues it to Firestore, then returns 200 immediately. The heavy
+    work runs asynchronously in process_webhook_event so Strava always gets a fast ack.
+    """
+    if req.method == "GET":
+        hub_mode = req.args.get("hub.mode")
+        hub_challenge = req.args.get("hub.challenge", "")
+        hub_verify_token = req.args.get("hub.verify_token", "")
+
+        if hub_mode != "subscribe" or hub_verify_token != STRAVA_WEBHOOK_VERIFY_TOKEN.value:
+            return https_fn.Response("Forbidden", status=403)
+
+        return https_fn.Response(
+            json.dumps({"hub.challenge": hub_challenge}),
+            content_type="application/json",
+            status=200,
+        )
+
+    if req.method != "POST":
+        return https_fn.Response("Method not allowed", status=405)
+
+    # Verify HMAC-SHA256 signature from Strava
+    raw_body = req.get_data()
+    signature = req.headers.get("X-Hub-Signature", "")
+    expected_sig = "sha256=" + hmac.new(
+        STRAVA_CLIENT_SECRET.value.encode(),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(signature, expected_sig):
+        logger.warning("Webhook signature mismatch — request rejected")
+        return https_fn.Response("Forbidden", status=403)
+
+    try:
+        payload = json.loads(raw_body) if raw_body else {}
+    except (json.JSONDecodeError, ValueError):
+        return https_fn.Response("Bad Request", status=400)
+
+    object_type = payload.get("object_type")
+    aspect_type = payload.get("aspect_type")
+    activity_id = str(payload.get("object_id", ""))
+
+    if object_type != "activity" or aspect_type not in ("create", "update"):
+        return https_fn.Response("", status=200)
+
+    # Enqueue the event and acknowledge immediately. Strava expects a response within
+    # ~2s; the actual mileage update + email runs in process_webhook_event, triggered
+    # by this write. A deterministic doc ID makes duplicate Strava deliveries idempotent:
+    # a redelivery overwrites the same doc and does not re-fire the create trigger.
+    event_time = payload.get("event_time") or int(datetime.now(timezone.utc).timestamp())
+    doc_id = f"{activity_id}_{aspect_type}_{event_time}"
+    _get_db().collection(WEBHOOK_EVENTS_COLLECTION).document(doc_id).set({
+        "object_id": activity_id,
+        "aspect_type": aspect_type,
+        "owner_id": payload.get("owner_id"),
+        "event_time": event_time,
+        "received_at": datetime.now(timezone.utc),
+    })
+
+    logger.info("Webhook event enqueued", extra={
+        "doc_id": doc_id,
+        "aspect_type": aspect_type,
+        "activity_id": activity_id,
+    })
+    return https_fn.Response("", status=200)
+
+
+@firestore_fn.on_document_created(
+    document=WEBHOOK_EVENTS_COLLECTION + "/{eventId}",
+    secrets=[STRAVA_CLIENT_SECRET, SMTP_PASSWORD, RESET_SECRET],
+)
+def process_webhook_event(event: firestore_fn.Event) -> None:
+    """
+    Background processor for enqueued Strava webhook events. Runs off the request path,
+    so it has no 2s deadline. A failed create event self-heals: run_check always catches
+    up everything since last_check_at, which only advances when its transaction commits,
+    so the next ride re-picks-up anything missed. The counted_rides ledger keeps repeated
+    processing idempotent.
+    """
+    if event.data is None:
+        return
+
+    data = event.data.to_dict() or {}
+    aspect_type = data.get("aspect_type")
+    activity_id = str(data.get("object_id", ""))
+
+    db = _get_db()
+    config = _load_function_config()
+
+    if aspect_type == "create":
+        result = run_check(db, config)
+        _send_threshold_notifications(db, result, config)
+        logger.info("Processed activity:create", extra={
+            "activity_id": activity_id,
+            "rides_added": result["rides_added"],
+            "new_cumulative": result["new_cumulative"],
+        })
+    elif aspect_type == "update":
+        access_token = refresh_strava_token(
+            db, config["strava_client_id"], config["strava_client_secret"]
+        )
+        result = handle_activity_update(db, activity_id, access_token, config)
+        if result:
+            _send_threshold_notifications(db, result, config)
+        logger.info("Processed activity:update", extra={
+            "activity_id": activity_id,
+            "adjusted": result is not None,
+            "miles_delta": result["miles_added"] if result else 0,
+        })
+
+    # Remove the processed event so the queue collection stays small.
+    event.data.reference.delete()
 
 
 @https_fn.on_request(secrets=[RESET_SECRET])
